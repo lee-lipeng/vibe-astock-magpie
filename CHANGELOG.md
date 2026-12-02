@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1 — 2026-12-02
+
+magpie 页面按 magpie 的 review 重做（`install` / `models` / `verify` / `doctor` 的行为没变）。
+
+- 加载 `_magpie/bridge.js` 并 `await magpie.ready`：不报到的页面 10 秒后会被 magpie 换成「此页面已停止工作」。
+- 语言跟随 `magpie.theme.lang`，样式改用 `--magpie-*` 变量；页内的中英切换已去掉。
+- 每个值改成只读输入框，点击全选；复制被沙箱拒绝时按钮显示「已选中，按 Ctrl+C」。
+- 先给「什么都不用装」的手填路径；`npx vibe-astock-magpie install` 降为可选，并写明它改哪三个文件、`uninstall` 可撤销、`--no-ui` 只写配置。
+- 页面不再写死模型名；显示本地 key `magpie`，地址指向 magpie 的 设置 → Gateway URL。
+- `magpie.permissions` 为空数组，新增 `vibe-astock.test.mjs`（`bun test` 5 项）。
+
 ## 0.2.0 — 2026-11-13
 
 - 「接入 AI」下拉里列出网关的每个模型（`Magpie · GLM-5.3-Flash —— auto/glm-5.3-flash · 1.0M`），
