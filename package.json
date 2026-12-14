@@ -1,6 +1,6 @@
 {
   "name": "vibe-astock-magpie",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Connect Vibe AStock (A-share short-line workbench) to a local magpie gateway: every gateway model in the Connect AI picker, a capability matrix, and a magpie page plugin",
   "type": "module",
   "bin": {
