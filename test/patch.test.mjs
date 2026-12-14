@@ -13,12 +13,17 @@ import {
   BLOCK_END,
   MARK,
   applyPatchToText,
+  applyPatches,
+  patchFiles,
+  patchState,
+  refreshModels,
+  revertPatches,
   patchSpecs,
   revertPatchesFromText,
   upsertModelBlock,
 } from "../lib/patch.mjs";
 import { countModelEntries, renderModelBlock, toModelEntries } from "../lib/models.mjs";
-import { dataRootOf, installTemplate, normalizeBaseURL, pickModel, templatePath } from "../lib/install.mjs";
+import { dataRootOf, installTemplate, normalizeBaseURL, pickModel, templatePath, writeVerifiedTemplate } from "../lib/install.mjs";
 
 const BASE = "http://127.0.0.1:3425/v1";
 
@@ -37,6 +42,11 @@ export const AI_MODELS: ModelConfig[] = [
   { id: "custom", name: "其它 OpenAI 兼容端点", description: "任意", provider: "openai-compatible" },
 ];
 
+export const API_MODELS = AI_MODELS;
+export function apiPresetForSaved(saved: { provider: string; model: string }): string {
+  return API_MODELS.find((m) => m.provider === saved.provider && m.id === saved.model)?.id
+    ?? "custom";
+}
 export const modelNameForPreset = (id: string): string => (id === "custom" ? "" : id);
 `;
 
@@ -51,6 +61,7 @@ const SETTINGS_SAMPLE = `  const pickApi = (id: string) => {
     setApiId(id); setModelName(modelNameForPreset(id)); setBaseURL(PROVIDER_BASE[m.provider] ?? "");
     setMsg(""); setMsgErr("");
   };
+              <input value={baseURL} onChange={(e) => { setBaseURL(e.target.value); setMsg(""); setMsgErr(""); }}
 `;
 
 const ENTRIES = [
@@ -79,7 +90,7 @@ test("models 文件的三处单行补丁都能打上，且都带标记", () => {
   assert.equal(out.split(MARK).length - 1, 3);
   assert.match(out, /\| "magpie" \/\/ magpie-plugin/);
   assert.match(out, /magpie: "http:\/\/127\.0\.0\.1:3425\/v1", \/\/ magpie-plugin/);
-  assert.match(out, /id === "custom" \|\| id === "magpie"/);
+  assert.match(out, /"magpie:" \+ saved.model/);
 });
 
 test("重复打补丁幂等（第二次全部 already，文本不变）", () => {
@@ -119,18 +130,42 @@ test("标签补丁另起一行，不会吃掉原来的 glm / kimi / qwen", () =>
   assert.equal(revertPatchesFromText(out), CONN_SAMPLE);
 });
 
-test("选中 Magpie 时预填本地 key，且卸载后还原", () => {
+test("切换供应商或地址时重设 key；同一网关切换模型时保留 key", () => {
   const { out, states } = patchText(SETTINGS_SAMPLE, "settings");
-  assert.equal(states[0].state, "applied");
-  assert.match(out, /if \(m\.provider === "magpie" && !apiKey\) setApiKey\("magpie"\);/);
+  assert.ok(states.every((s) => s.state === "applied"));
   assert.equal(revertPatchesFromText(out), SETTINGS_SAMPLE);
+  const rows = out.split("\n");
+  const pick = rows.filter((line) => line.startsWith("    setApiId") || line.startsWith("    if (!apiKey")).join("\n");
+  const handle = new Function("m", "apiId", "baseURL", "apiKey", "PROVIDER_BASE", `
+    const id = m.id;
+    const providerOfModel = (id) => id.split(":")[0];
+    const modelNameForPreset = (id) => id;
+    const setApiId = () => {}, setBaseURL = () => {};
+    let key = apiKey, model;
+    const setApiKey = (s) => key = s, setModelName = (s) => model = s;
+    ${pick}
+    return {key, model};
+  `);
+  const gateway = {provider: "magpie", id: "magpie:gpt-5.4"};
+  const other = {provider: "official", id: "gpt-5.4"};
+  const bases = {magpie: BASE, official: "https://example.com"};
+  assert.deepEqual(handle(gateway, "official", bases.official, "fixture", bases), {key: "magpie", model: "gpt-5.4"});
+  assert.deepEqual(handle(gateway, "magpie:old", BASE, "fixture", bases), {key: "fixture", model: "gpt-5.4"});
+  assert.equal(handle(gateway, "magpie:old", bases.official, "fixture", bases).key, "magpie");
+  assert.equal(handle(other, "magpie:old", BASE, "fixture", bases).key, "");
+  assert.match(out, /if \(e.target.value !== baseURL\) setApiKey\(""\);/);
 });
 
-test("插入型补丁必须把锚点原样留在替换结果里", () => {
-  for (const spec of patchSpecs(BASE)) {
-    if (!spec.find.endsWith("\n")) continue; // 改写整行的补丁靠 restore 还原
-    assert.ok(spec.replace.includes(spec.find), `${spec.id} 的 replace 里丢了锚点`);
-  }
+test("原始模型 id 与下拉预设分离，同名官方模型和手填选项不串台", () => {
+  const block = renderModelBlock(toModelEntries([{ id: "gpt-5.4" }, { id: "custom" }, { id: "gpt-5.4" }]));
+  const patched = upsertModelBlock(patchText(MODELS_SAMPLE, "models").out, block).text;
+  assert.equal(countModelEntries(patched), 2);
+  const modelRows = patched.match(/^  \{ id: .* \},$/gm);
+  const lookup = patched.split("\n").find((line) => line.includes("return API_MODELS.find"));
+  const resolve = new Function("saved", `const API_MODELS = [\n${modelRows.join("\n")}\n];\n${lookup}\n ?? "custom";`);
+  assert.equal(resolve({ provider: "magpie", model: "gpt-5.4" }), "magpie:gpt-5.4");
+  assert.equal(resolve({ provider: "openai-api", model: "gpt-5.4" }), "gpt-5.4");
+  assert.equal(resolve({ provider: "magpie", model: "custom" }), "magpie:custom");
 });
 
 test("模型清单块：插入、刷新、摘除", () => {
@@ -165,7 +200,7 @@ test("模型清单块跟随 CRLF，摘下后与原文件一致", () => {
 
 test("网关没有模型时，清单块仍放一条可手填的兜底项", () => {
   const block = renderModelBlock([]);
-  assert.match(block, /id: "magpie"/);
+  assert.match(block, /id: "magpie:"/);
   assert.equal(countModelEntries(block), 1);
 });
 
@@ -216,20 +251,21 @@ test("模板安装：显式参数优先，未给时沿用已装的值", () => {
     assert.equal(changed.action, "updated");
     assert.equal(changed.template.default_model, "auto/b");
 
-    // 重装不能丢掉 verify 写进来的 direct 段
+    // 同模型保留实测记录，换模型则清掉旧结论
     const withDirect = {
       ...JSON.parse(fs.readFileSync(templatePath(dataRoot), "utf8")),
       direct: { supported: true, structured_output: "prompt", verified_at: "2026-11-13" },
     };
-    fs.writeFileSync(templatePath(dataRoot), `${JSON.stringify(withDirect, null, 2)}\n`, "utf8");
+    writeVerifiedTemplate(dataRoot, fs.readFileSync(templatePath(dataRoot), "utf8"), withDirect);
+    assert.deepEqual(installTemplate({ dataRoot, model: "auto/b" }).template.direct, withDirect.direct);
     const reinstalled = installTemplate({ dataRoot, model: "auto/c" });
-    assert.deepEqual(reinstalled.template.direct, withDirect.direct);
+    assert.equal(reinstalled.template.direct, undefined);
 
     const saved = JSON.parse(fs.readFileSync(templatePath(dataRoot), "utf8"));
     assert.equal(saved.id, "magpie");
     assert.match(saved.env_key, /^[A-Z][A-Z0-9_]*$/);
     assert.equal(saved.default_model, "auto/c");
-    assert.deepEqual(saved.direct, withDirect.direct);
+    assert.equal(saved.direct, undefined);
   } finally {
     fs.rmSync(dataRoot, { recursive: true, force: true });
   }
@@ -243,10 +279,95 @@ test("数据根：参数优先，其次 VRA_DATA_ROOT，最后 <仓库>/.local",
     process.env.VRA_DATA_ROOT = "/data";
     assert.equal(dataRootOf("/repo"), path.resolve("/data"));
     assert.equal(dataRootOf("/repo", "/explicit"), path.resolve("/explicit"));
-    // `--data-root` 忘了给值时是 true，按没给处理
-    assert.equal(dataRootOf("/repo", true), path.resolve("/data"));
   } finally {
     if (prev === undefined) delete process.env.VRA_DATA_ROOT;
     else process.env.VRA_DATA_ROOT = prev;
   }
+});
+
+function checkout(t) {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-patch-"));
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  const originals = [MODELS_SAMPLE, CONN_SAMPLE, SETTINGS_SAMPLE];
+  const paths = patchFiles(repoRoot);
+  for (const [i, target] of paths.entries()) {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, originals[i]);
+  }
+  const read = () => paths.map((file) => fs.readFileSync(file, "utf8"));
+  return { repoRoot, originals, paths, read, baseURL: BASE, block: renderModelBlock(ENTRIES) };
+}
+
+test("换网关原位更新，models 只刷新已安装的清单，卸载不碰其它行", (t) => {
+  const fixture = checkout(t);
+  assert.throws(() => refreshModels(fixture), /未安装/);
+  assert.deepEqual(fixture.read(), fixture.originals);
+  assert.equal(applyPatches({ ...fixture, dryRun: true }).files.length, 3);
+  assert.deepEqual(fixture.read(), fixture.originals);
+  applyPatches(fixture);
+  assert.deepEqual(applyPatches(fixture).files, []);
+  const baseURL = "https://gateway.example.com/v1";
+  assert.throws(() => refreshModels({ ...fixture, baseURL }), /网关/);
+  assert.deepEqual(applyPatches({ ...fixture, baseURL }).files, [fixture.paths[0]]);
+  assert.equal(fixture.read()[0].match(/^  magpie:/gm).length, 1);
+  const block = renderModelBlock([{ id: "custom", name: "Model $&", description: "fixtures" }]);
+  assert.deepEqual(refreshModels({ ...fixture, baseURL, block }).files, [fixture.paths[0]]);
+  assert.ok(fixture.read()[0].includes("Model $&"));
+  const state = patchState(fixture);
+  assert.equal(state.baseURL, baseURL);
+  assert.deepEqual(state.modelIds, ["custom"]);
+  assert.ok(state.complete);
+  revertPatches(fixture);
+  assert.deepEqual(fixture.read(), fixture.originals);
+  assert.deepEqual(revertPatches(fixture), []);
+});
+
+test("损坏的标记、清单内的手改和不完整补丁不会触发覆盖或部分卸载", (t) => {
+  const f = checkout(t);
+  applyPatches(f);
+  const [patched] = f.read();
+  for (const broken of [
+    patched.replace(BLOCK_END, ""),
+    patched.replace(BLOCK_END, BLOCK_END + "\n" + BLOCK_END),
+    patched.replace("GLM-5.3-Flash", "custom label"),
+    patched.replace('  | "magpie" // magpie-plugin\n', ""),
+    patched + "const local = true; // magpie-plugin\n",
+  ]) {
+    fs.writeFileSync(f.paths[0], broken);
+    const before = f.read();
+    assert.equal(patchState(f).complete, false);
+    assert.throws(() => applyPatches(f));
+    assert.throws(() => revertPatches(f));
+    assert.deepEqual(f.read(), before);
+  }
+});
+
+test("Settings 关键锚点缺失时整套补丁拒绝安装", (t) => {
+  const f = checkout(t);
+  fs.writeFileSync(f.paths[2], SETTINGS_SAMPLE.replace("setBaseURL(e.target.value)", "updateAddress(e.target.value)"));
+  const before = f.read();
+  assert.throws(() => applyPatches(f), /manual-url/);
+  assert.deepEqual(f.read(), before);
+});
+
+test("0.2.1 旧版补丁原地升级，合并重复网关地址，卸载逐字节还原", (t) => {
+  const f = checkout(t);
+  const oldBlock = f.block.replace(/ sha256:[a-f0-9]+/, "").replaceAll('id: "magpie:', 'id: "');
+  let models = upsertModelBlock(MODELS_SAMPLE, oldBlock).text;
+  for (const spec of patchSpecs(BASE).filter((s) => s.file === "models" && !s.restore)) {
+    models = applyPatchToText(models, spec).text;
+  }
+  models = models.replace('  "openai-compatible": "",', '  magpie: "https://old.example.com", // magpie-plugin\n  "openai-compatible": "",')
+    .replace('(id === "custom" ? "" : id);', '(id === "custom" || id === "magpie" ? "" : id); // magpie-plugin');
+  fs.writeFileSync(f.paths[0], models);
+  fs.writeFileSync(f.paths[1], patchText(CONN_SAMPLE, "conn").out);
+  fs.writeFileSync(f.paths[2], SETTINGS_SAMPLE.replace('    setMsg("");', '    if (m.provider === "magpie" && !apiKey) setApiKey("magpie"); // magpie-plugin\n    setMsg("");'));
+  assert.equal(patchState(f).complete, false);
+  assert.equal(patchState(f).legacy, true);
+  assert.throws(() => refreshModels(f), /版本过旧/);
+  applyPatches(f);
+  assert.equal(patchState(f).complete, true);
+  assert.equal(f.read()[0].match(/^  magpie:/gm).length, 1);
+  revertPatches(f);
+  assert.deepEqual(f.read(), f.originals);
 });

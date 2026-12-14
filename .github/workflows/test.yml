@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: node ${{ matrix.node }} · ${{ matrix.os }}
@@ -15,9 +18,23 @@ jobs:
         node: [22, 24]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      # 纯函数测试：不需要 magpie 网关，也不需要 Vibe AStock 仓库
+      # CLI 回归测试不需要真实网关或账号
       - run: npm test
       - run: node bin/cli.mjs --help
+
+  page:
+    name: magpie page (Bun)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - run: bun test ./magpie-page/vibe-astock.test.mjs

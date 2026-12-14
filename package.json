@@ -19,7 +19,8 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test test/patch.test.mjs",
+    "test": "node --test \"test/*.test.mjs\"",
+    "test:upstream": "node test/upstream-smoke.mjs",
     "doctor": "node bin/cli.mjs doctor"
   },
   "keywords": [
